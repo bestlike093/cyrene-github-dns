@@ -66,3 +66,5 @@ plugin.register({
   log() {},
 }).then(() => console.log('ok'))
 ```
+ 
+"<!-- coderabbit smoke test: review this line -->" 
