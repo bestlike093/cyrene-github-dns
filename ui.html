@@ -128,6 +128,12 @@
       try { return new Date(ts).toLocaleTimeString('zh-CN', { hour12: false }) } catch { return '—' }
     }
 
+    function escHtml(value) {
+      return String(value == null ? '' : value).replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+      }[ch]))
+    }
+
     function setMessage(text, kind) {
       const el = $('msg')
       el.textContent = text || ''
@@ -150,10 +156,10 @@
       $('scanBtn').disabled = Boolean(busy)
       $('applyBtn').disabled = Boolean(busy) || !best
       $('clearBtn').disabled = Boolean(busy) || !state.currentIp
-      $('installBtn').disabled = Boolean(busy) || state.installed
-      $('installBtn').textContent = state.installed ? '任务已安装' : '安装计划任务'
+      $('installBtn').disabled = Boolean(busy)
+      $('installBtn').textContent = state.installed ? '刷新任务' : '安装计划任务'
       $('help').textContent = state.installed
-        ? '写 hosts 由计划任务以最高权限完成，插件本身不提权。hosts 里只会多出一个带标记的块。'
+        ? '写 hosts 由计划任务以最高权限执行 C:\\ProgramData 下的固定副本，插件目录里的脚本不会被提权运行。插件更新后点「刷新任务」同步副本。'
         : '第一次使用需要点「安装计划任务」，会弹一次 UAC。之后所有切换都静默完成。'
 
       if (!rows.length) {
@@ -163,12 +169,12 @@
       $('rows').innerHTML = rows.map((row) => {
         const status = row.ok ? '可用' : shortError(row.error)
         const cls = row.ok ? 'ok' : 'bad'
-        const title = row.error ? String(row.error).replace(/"/g, '&quot;') : ''
+        const title = row.error ? escHtml(row.error) : ''
         return '<tr>'
-          + '<td>' + row.ip + '</td>'
-          + '<td class="' + cls + '" title="' + title + '">' + status + '</td>'
+          + '<td>' + escHtml(row.ip) + '</td>'
+          + '<td class="' + cls + '" title="' + title + '">' + escHtml(status) + '</td>'
           + '<td>' + (row.ms ? row.ms + ' ms' : '—') + '</td>'
-          + '<td class="muted">' + ((row.sources || []).join(' / ') || '—') + '</td>'
+          + '<td class="muted">' + escHtml((row.sources || []).join(' / ') || '—') + '</td>'
           + '</tr>'
       }).join('')
     }

@@ -13,7 +13,8 @@ const DATA_DIR = path.join(PLUGIN_DIR, 'data')
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json')
 const APPLY_FILE = path.join(DATA_DIR, 'apply.json')
 const APPLY_RESULT = path.join(DATA_DIR, 'apply-result.json')
-const HOSTS_PATH = 'C:\\Windows\\System32\\drivers\\etc\\hosts'
+const SYSTEM_ROOT = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'
+const HOSTS_PATH = path.join(SYSTEM_ROOT, 'System32', 'drivers', 'etc', 'hosts')
 const TASK_NAME = 'cyrene-github-dns-apply'
 const MARK_START = '# >>> cyrene-github-dns >>>'
 const MARK_END = '# <<< cyrene-github-dns <<<'
@@ -22,8 +23,11 @@ const DEFAULT_CONFIG = { enabled: true, intervalMinutes: 10, currentIp: '', last
 
 let win = null
 let scanTimer = null
-let scanBusy = false
+let scanPromise = null
+let hostsQueue = Promise.resolve()
+let configQueue = Promise.resolve()
 let ctxRef = null
+let disposed = false
 
 function log(...args) {
   try {
@@ -56,16 +60,36 @@ async function readConfig() {
   return Object.assign({}, DEFAULT_CONFIG, saved || {})
 }
 
-async function saveConfig(patch) {
-  const config = await readConfig()
-  Object.assign(config, patch)
-  await writeJson(CONFIG_FILE, config)
-  return config
+function saveConfig(patch) {
+  const run = async () => {
+    const config = await readConfig()
+    Object.assign(config, patch)
+    await writeJson(CONFIG_FILE, config)
+    return config
+  }
+  const next = configQueue.then(run, run)
+  configQueue = next.catch(() => {})
+  return next
+}
+
+function decodeHosts(buffer) {
+  if (buffer.length >= 3 && buffer[0] === 0xEF && buffer[1] === 0xBB && buffer[2] === 0xBF) {
+    return buffer.subarray(3).toString('utf8')
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xFF && buffer[1] === 0xFE) {
+    return buffer.subarray(2).toString('utf16le')
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xFE && buffer[1] === 0xFF) {
+    const swapped = Buffer.from(buffer.subarray(2))
+    swapped.swap16()
+    return swapped.toString('utf16le')
+  }
+  return buffer.toString('utf8')
 }
 
 async function readHosts() {
   try {
-    return await fsp.readFile(HOSTS_PATH, 'utf8')
+    return decodeHosts(await fsp.readFile(HOSTS_PATH))
   } catch {
     return ''
   }
@@ -100,6 +124,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function runHostsExclusive(fn) {
+  const next = hostsQueue.then(fn, fn)
+  hostsQueue = next.catch(() => {})
+  return next
+}
+
 async function runTask() {
   const state = await taskState()
   if (state === 'Missing') throw new Error('计划任务还没安装，先点「安装计划任务」')
@@ -118,40 +148,47 @@ async function waitResult(requestId, timeoutMs = 20000) {
   return null
 }
 
-async function applyIp(ip) {
-  if (!ip || !/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) throw new Error('IP 格式不对')
-  await ensureDir()
-  const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
-  await writeJson(APPLY_FILE, { action: 'apply', ip, domains: DOMAINS, requestId, at: new Date().toISOString() })
-  await runTask()
-  const row = await waitResult(requestId)
-  if (!row) {
-    const state = await taskState()
-    if (state === 'Disabled') throw new Error('计划任务被禁用了，去任务计划程序里启用它')
-    if (state === 'Running') throw new Error('计划任务还在运行，稍等一下再试')
-    throw new Error('计划任务没有回结果，检查任务是否被禁用')
-  }
-  if (!row.ok) throw new Error(row.error || '写入 hosts 失败')
-  await saveConfig({ currentIp: ip, lastApply: { at: row.at, action: 'apply', ip, backup: row.backup } })
-  return row
+function applyIp(ip) {
+  if (disposed) throw new Error('插件已停用')
+  if (!scanner.isIPv4(ip)) throw new Error('IP 格式不对')
+  return runHostsExclusive(async () => {
+    if (disposed) throw new Error('插件已停用')
+    await ensureDir()
+    const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    await writeJson(APPLY_FILE, { action: 'apply', ip, domains: DOMAINS, requestId, at: new Date().toISOString() })
+    await runTask()
+    const row = await waitResult(requestId)
+    if (!row) {
+      const state = await taskState()
+      if (state === 'Disabled') throw new Error('计划任务被禁用了，去任务计划程序里启用它')
+      if (state === 'Running') throw new Error('计划任务还在运行，稍等一下再试')
+      throw new Error('计划任务没有回结果，检查任务是否被禁用')
+    }
+    if (!row.ok) throw new Error(row.error || '写入 hosts 失败')
+    await saveConfig({ currentIp: ip, lastApply: { at: row.at, action: 'apply', ip, backup: row.backup } })
+    return row
+  })
 }
 
-async function clearBlock() {
-  await ensureDir()
-  const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
-  await writeJson(APPLY_FILE, { action: 'clear', domains: DOMAINS, requestId, at: new Date().toISOString() })
-  await runTask()
-  const row = await waitResult(requestId)
-  if (!row) throw new Error('计划任务没有回结果，检查任务是否被禁用')
-  if (!row.ok) throw new Error(row.error || '恢复 hosts 失败')
-  await saveConfig({ currentIp: '', lastApply: { at: row.at, action: 'clear', ip: '', backup: row.backup } })
-  return row
+function clearBlock() {
+  if (disposed) throw new Error('插件已停用')
+  return runHostsExclusive(async () => {
+    if (disposed) throw new Error('插件已停用')
+    await ensureDir()
+    const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    await writeJson(APPLY_FILE, { action: 'clear', domains: DOMAINS, requestId, at: new Date().toISOString() })
+    await runTask()
+    const row = await waitResult(requestId)
+    if (!row) throw new Error('计划任务没有回结果，检查任务是否被禁用')
+    if (!row.ok) throw new Error(row.error || '恢复 hosts 失败')
+    await saveConfig({ currentIp: '', lastApply: { at: row.at, action: 'clear', ip: '', backup: row.backup } })
+    return row
+  })
 }
 
 async function scanNow() {
-  if (scanBusy) return (await readConfig()).lastScan
-  scanBusy = true
-  try {
+  if (scanPromise) return scanPromise
+  scanPromise = (async () => {
     const result = await scanner.scan({ host: scanner.TARGET_HOST, timeout: 4000, concurrency: 5 })
     const config = await readConfig()
     const currentIp = config.currentIp || await readCurrentIp()
@@ -166,8 +203,11 @@ async function scanNow() {
     }
     await saveConfig({ currentIp, lastScan })
     return lastScan
+  })()
+  try {
+    return await scanPromise
   } finally {
-    scanBusy = false
+    scanPromise = null
   }
 }
 
@@ -199,21 +239,46 @@ async function applyBest() {
 async function installTask() {
   const script = path.join(PLUGIN_DIR, 'scripts', 'install-task.ps1')
   if (!fs.existsSync(script)) throw new Error('安装脚本缺失')
+  const requestId = Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
   const quoted = script.replace(/'/g, "''")
-  const command = `Start-Process -FilePath powershell.exe -Verb RunAs -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','${quoted}'`
-  await exec('powershell.exe', ['-NoProfile', '-Command', command], 8000)
-  return { ok: true, message: '已发起安装，请在 UAC 弹窗里点「是」' }
+  const quotedPlugin = PLUGIN_DIR.replace(/'/g, "''")
+  const taskUser = [process.env.USERDOMAIN, process.env.USERNAME].filter(Boolean).join('\\')
+  const quotedUser = taskUser.replace(/'/g, "''")
+  const command = `Start-Process -FilePath powershell.exe -Verb RunAs -Wait -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File "${quoted}" -PluginDir "${quotedPlugin}" -RequestId "${requestId}" -TaskUser "${quotedUser}"'`
+  try {
+    await exec('powershell.exe', ['-NoProfile', '-Command', command], 120000)
+  } catch (error) {
+    return { ok: false, message: '安装没有完成：' + (error && error.message ? error.message : error) }
+  }
+  const result = await readJson(path.join(DATA_DIR, 'install-result.json'), null)
+  if (!result || result.requestId !== requestId) {
+    return { ok: false, message: '安装脚本没有回结果，检查 UAC 是否被取消' }
+  }
+  if (!result.ok) return { ok: false, message: '安装失败：' + (result.error || '未知错误') }
+  return { ok: true, message: '计划任务已安装' }
 }
 
 function scheduleScan(delayMs, first) {
   if (scanTimer) clearTimeout(scanTimer)
   scanTimer = setTimeout(async () => {
+    if (disposed) return
     try {
       const config = await readConfig()
       if (config.enabled) {
         const scan = await scanNow()
-        const currentOk = scan.rows.find((row) => row.ip === config.currentIp && row.ok)
-        if (!currentOk && scan.best && scan.best.ip !== config.currentIp) {
+        let currentOk = scan.rows.find((row) => row.ip === config.currentIp && row.ok)
+        if (config.currentIp && !currentOk) {
+          const currentRow = await scanner.probe(config.currentIp, { host: scanner.TARGET_HOST, timeout: 4000 })
+          if (currentRow.ok) currentOk = currentRow
+        }
+        if (config.currentIp && !currentOk && scan.best && scan.best.ip !== config.currentIp) {
+          if (disposed) return
+          const latest = await readConfig()
+          const latestHostsIp = await readCurrentIp()
+          if (!latest.enabled || !latest.currentIp || latest.currentIp !== config.currentIp || latestHostsIp !== config.currentIp) {
+            log('托管状态已变化，跳过自动切换')
+            return
+          }
           log('当前 IP 失效，自动切换到 ' + scan.best.ip)
           await applyIp(scan.best.ip)
         }
@@ -221,12 +286,15 @@ function scheduleScan(delayMs, first) {
     } catch (error) {
       log('自动扫描失败：' + (error && error.message ? error.message : error))
     }
+    if (disposed) return
     const next = await readConfig()
+    if (disposed) return
     scheduleScan(Math.max(2, Number(next.intervalMinutes) || 10) * 60000, false)
   }, first ? delayMs : delayMs)
 }
 
 async function register(ctx) {
+  disposed = false
   ctxRef = ctx
   await ensureDir()
 
@@ -259,7 +327,7 @@ async function register(ctx) {
     name: '扫描 GitHub 入口 IP',
     description: '从多个 DoH 源和系统 DNS 收集 github.com 候选 IP，逐个做 TLS 握手验证，返回可用列表。用户说 GitHub 打不开、扫描入口 IP 时使用。',
     enabled: true,
-    risk: 'safe',
+    risk: 'network',
     effectKind: 'read',
     inputSchema: { type: 'object', properties: {}, required: [] },
     async execute() {
@@ -318,6 +386,7 @@ async function register(ctx) {
   ctx.registerIpc('install', () => installTask())
 
   ctx.onDispose(() => {
+    disposed = true
     if (scanTimer) clearTimeout(scanTimer)
     scanTimer = null
   })
@@ -349,6 +418,7 @@ async function open() {
 }
 
 async function unregister() {
+  disposed = true
   if (scanTimer) clearTimeout(scanTimer)
   scanTimer = null
   if (win && !win.isDestroyed()) win.close()
