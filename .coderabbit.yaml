@@ -1,0 +1,54 @@
+language: "zh-CN"
+early_access: false
+enable_free_tier: true
+
+tone_instructions: "审查从严：优先指出会导致错误、数据损坏、权限越界或安全风险的问题，再提可维护性建议。"
+
+reviews:
+  profile: "assertive"
+  high_level_summary: true
+  high_level_summary_placeholder: "@coderabbitai summary"
+  poem: false
+  review_status: true
+  review_details: true
+  collapse_walkthrough: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "^main$"
+
+  path_filters:
+    - "!dist/**"
+    - "!**/*.lock"
+    - "!LICENSE"
+
+  path_instructions:
+    - path: "index.cjs"
+      instructions: |
+        - 重点检查 hosts 写入的边界条件：标记块是否完整、重复写入是否幂等、异常时是否可能留下半截内容。
+        - 路径处理必须拒绝重解析点/符号链接，禁止把用户可控路径拼到提权写入位置。
+        - 所有 fs/子进程调用必须有失败处理；不得吞掉异常后返回成功状态。
+        - 定时器、监听器和子进程必须在插件卸载时清理，避免重复注册或泄漏。
+        - 检查 PowerShell 参数拼接是否可能被注入，优先使用参数数组或转义。
+        - 扫描结果为空或网络失败时，保留上一次可用 IP，不要把 currentIp 清空。
+    - path: "scripts/*.ps1"
+      instructions: |
+        - 重点检查提权边界：需要管理员权限的操作是否显式声明，是否会静默降权。
+        - 写入 ProgramData 前必须校验目录不是重解析点、确实是目录、owner 为 Administrators 或 SYSTEM。
+        - 路径拼接必须使用 Join-Path，禁止字符串拼接用户输入。
+        - 计划任务参数必须正确转义；注册失败时返回明确错误，不要继续假装成功。
+        - 临时文件和备份必须在失败路径上也能清理或保留可恢复副本。
+        - 错误处理不得用空的 catch 吞掉异常。
+    - path: "ui.html"
+      instructions: |
+        - 检查 DOM 注入：所有来自插件状态或网络的内容必须转义，禁止直接 innerHTML 拼接。
+        - 检查 postMessage / WebView 消息边界，确认来源可信、消息结构经过校验。
+    - path: "manifest.json"
+      instructions: |
+        - 检查权限声明是否最小化；新增权限必须有明确用途。
+        - 检查版本号与 README/CHANGELOG 是否一致。
+
+chat:
+  auto_reply: true
